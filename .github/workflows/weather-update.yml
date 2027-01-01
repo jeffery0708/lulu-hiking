@@ -1,0 +1,76 @@
+name: Refresh mountain weather
+on:
+  schedule:
+    - cron: '17 0,8,16 * * *'
+  workflow_dispatch:
+    inputs:
+      verify_only:
+        description: 'Validate current snapshots and request/verify Pages build without another forecast fetch'
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: mountain-weather-refresh-main
+  cancel-in-progress: false
+jobs:
+  refresh:
+    if: github.repository == 'jeffery0708/lulu-hiking' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout main (pinned official action)
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: main
+          fetch-depth: 1
+      - name: Run offline schema and aggregation regression tests
+        run: python3 weather-refresh-test.py
+      - name: Fetch and independently validate both route snapshots
+        if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          python3 weather-refresh.py --index index.html --out "$stage"
+          python3 weather-refresh.py --index index.html --out "$stage" --verify-only
+          cp "$stage/weather-latest-g13.json.gz" weather-latest-g13.json.gz
+          cp "$stage/weather-latest-g16.json.gz" weather-latest-g16.json.gz
+          git diff --exit-code -- index.html weather-preview.html
+          git add -- weather-latest-g13.json.gz weather-latest-g16.json.gz
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m 'Refresh G13 and G16 public weather snapshots'
+            git push origin HEAD:main
+          fi
+      - name: Validate current branch snapshots
+        run: python3 weather-refresh.py --index index.html --out . --verify-only
+      - name: Request Pages branch build (no publishing-source changes)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds"
+      - name: Verify the public site actually serves both new snapshots
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          for attempt in $(seq 1 12); do
+            ok=1
+            for r in g13 g16; do
+              url="https://jeffery0708.github.io/lulu-hiking/weather-latest-$r.json.gz?run=$GITHUB_RUN_ID-$attempt"
+              if ! curl --fail --silent --show-error --max-time 25 "$url" -o "$tmp/$r.gz"; then
+                echo 'Pages fetch failed; do not claim deployment.' >&2
+                exit 1
+              fi
+              if ! cmp -s "weather-latest-$r.json.gz" "$tmp/$r.gz"; then ok=0; fi
+            done
+            if [[ "$ok" == 1 ]]; then
+              echo 'Both served gzip snapshots are byte-identical.'
+              exit 0
+            fi
+            sleep 30
+          done
+          echo 'GitHub Pages did not publish the expected data within the verification window.' >&2
+          exit 1
