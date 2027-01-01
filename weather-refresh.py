@@ -40,7 +40,10 @@ def validate_hourly(datum):
  if len(stamps)!=len(set(stamps)) or stamps!=sorted(stamps):raise RuntimeError('duplicate or unsorted forecast time')
 
 def fetch_batch(items):
- q=dict(latitude=','.join(str(p['lat']) for _,_,p in items),longitude=','.join(str(p['lon']) for _,_,p in items),elevation=','.join(str(p['elevation']) if p['elevation'] is not None else 'nan' for _,_,p in items),models=','.join(MODELS),hourly=','.join(V),timezone='Asia/Taipei',forecast_days=16,wind_speed_unit='ms',temperature_unit='celsius',precipitation_unit='mm')
+ q=dict(latitude=','.join(str(p['lat']) for _,_,p in items),longitude=','.join(str(p['lon']) for _,_,p in items),models=','.join(MODELS),hourly=','.join(V),timezone='Asia/Taipei',forecast_days=16,wind_speed_unit='ms',temperature_unit='celsius',precipitation_unit='mm')
+ elevations=[p.get('forecast_elevation_m',p['elevation']) for _,_,p in items]
+ if all(e is not None for e in elevations):q['elevation']=','.join(map(str,elevations))
+ elif any(e is not None for e in elevations):raise ValueError('mixed known/DEM elevation batch')
  url='https://api.open-meteo.com/v1/forecast?'+urllib.parse.urlencode(q)
  req=urllib.request.Request(url,headers={'User-Agent':'LuluHikingWeather/1.0 (+https://jeffery0708.github.io/lulu-hiking/)'})
  with urllib.request.urlopen(req,timeout=90) as r:d=json.load(r)
@@ -69,6 +72,7 @@ def points_from_site(index:pathlib.Path):
   for k,p in result[r].items():
    if not 21<=p['lat']<=26 or not 119<=p['lon']<=123:raise ValueError('coordinates out of bounds')
    if p.get('elevation') is not None and not 0<=p['elevation']<=4000:raise ValueError('elevation out of bounds')
+   if 'forecast_elevation_m' in p and (not 0<=p['forecast_elevation_m']<=4000 or not p.get('forecast_elevation_source')):raise ValueError('forecast elevation source/value invalid')
    if p['name']=='對觀':raise ValueError('canonical label must be 對關')
  return result
 def validate(doc,points):
@@ -82,6 +86,8 @@ def validate(doc,points):
  for k,entry in doc['points'].items():
   if entry['point']!=points[k]:raise ValueError('manifest drift')
   grid=entry['grid'];p=points[k]
+  if p.get('forecast_elevation_m') is not None and grid.get('elevation')!=p['forecast_elevation_m']:raise ValueError('forecast target elevation mismatch: '+k)
+  if p.get('elevation_status')=='dem_estimate' and (not isinstance(grid.get('elevation'),(int,float)) or isinstance(grid.get('elevation'),bool) or not math.isfinite(grid['elevation']) or not -100<=grid['elevation']<=4500):raise ValueError('DEM estimate missing or invalid: '+k)
   if abs(grid['lat']-p['lat'])>.5 or abs(grid['lon']-p['lon'])>.5:raise ValueError('grid out of bounds')
   t=dt.datetime.fromisoformat(entry['retrieved_at'])
   if not dt.timedelta(seconds=-1)<=date-t<=dt.timedelta(minutes=20):raise ValueError('mixed retrieval timestamp')
@@ -113,16 +119,18 @@ def refresh(index,out):
  pts=points_from_site(index)
  items=[(r,k,p) for r,x in pts.items() for k,p in x.items()]
  result={r:{} for r in pts}
- for i in range(0,len(items),8):
-  batch=items[i:i+8]
+ known=[x for x in items if x[2].get('forecast_elevation_m',x[2]['elevation']) is not None]
+ dem=[x for x in items if x[2].get('forecast_elevation_m',x[2]['elevation']) is None]
+ batches=[grp[i:i+8] for grp in (known,dem) for i in range(0,len(grp),8)]
+ for i,batch in enumerate(batches):
   # No retry on access denial/rate limit; do not move to another provider or IP.
   rows=fetch_batch(batch)
   if len(rows)!=len(batch):raise ValueError('partial response')
   for r,k,data in rows:
    if k in result[r]:raise ValueError('duplicate node')
    result[r][k]=data
-  print(f'batch {i//8+1}: {len(rows)} points',flush=True)
-  if i+8<len(items):time.sleep(2)
+  print(f'batch {i+1}: {len(rows)} points',flush=True)
+  if i+1<len(batches):time.sleep(2)
  docs={};metrics={}
  for r,entries in result.items():
   errors=[]
