@@ -32,4 +32,16 @@ class WeatherQA(unittest.TestCase):
    h[var+'_ecmwf_ifs']=values
   row=w.aggregate(h,'ecmwf_ifs')['2027-01-01T00:00']
   self.assertEqual(row,[0,2,6,6,7,6,3])
+ def test_negative_source_samples_are_missing_not_zero(self):
+  h={'time':['2027-01-12T00:00','2027-01-12T01:00','2027-01-12T02:00','2027-01-12T03:00']}
+  m='ecmwf_aifs025_single'
+  for var,values in [('temperature_2m',[-5,-2,-1,0]),('precipitation',[0,0.4,-0.02,0.3]),('wind_speed_10m',[-0.1,5,6,7]),('wind_gusts_10m',[2,3,-0.1,4]),('snowfall',[0,0,-0.02,0.1]),('weather_code',[1,2,3,4])]:h[var+'_'+m]=values
+  row=w.aggregate(h,m)['2027-01-12T00:00']
+  self.assertEqual(row,[-5,-1,None,None,None,None,3])
+  self.assertEqual(len(w.negative_samples(h)),4)
+ def test_valid_zero_is_not_missing(self):
+  h={'time':['2027-01-12T00:00','2027-01-12T01:00','2027-01-12T02:00','2027-01-12T03:00']}
+  for v in w.V[1:5]:h[v+'_ecmwf_ifs']=[0,0,0,0]
+  self.assertEqual(w.aggregate(h,'ecmwf_ifs')['2027-01-12T00:00'][2:6],[0,0,0,0])
+  self.assertEqual(w.negative_samples(h),[])
 if __name__=='__main__':unittest.main()

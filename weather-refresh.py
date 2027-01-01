@@ -12,6 +12,16 @@ MODELS={
 V=['temperature_2m','precipitation','wind_speed_10m','wind_gusts_10m','snowfall','weather_code']
 def now():return dt.datetime.now(dt.timezone.utc).isoformat()
 def valid(vals):return len(vals)==3 and all(isinstance(v,(float,int)) and not isinstance(v,bool) and math.isfinite(v) for v in vals)
+def valid_nonnegative(vals):return valid(vals) and all(v>=0 for v in vals)
+def negative_samples(h):
+ # Preserve source anomalies for traceability; invalid samples are never zero-filled.
+ issues=[]
+ for model in MODELS:
+  for var in V[1:5]:
+   for i,v in enumerate(h.get(var+'_'+model,[])):
+    if isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) and v<0:
+     issues.append({'kind':'negative_source_value','model':model,'variable':var,'time':h['time'][i] if i<len(h['time']) else None,'value':v})
+ return issues
 def aggregate(h,model):
  ts=h['time']; idx={v:i for i,v in enumerate(ts)}; rows={}
  for start in ts:
@@ -23,7 +33,7 @@ def aggregate(h,model):
   def get(v,stamps):
    arr=h.get(v+'_'+model,[]);return [arr[idx[t]] if t in idx and idx[t]<len(arr) else None for t in stamps]
   t=get(V[0],instant);rain=get(V[1],times);wind=get(V[2],instant);gust=get(V[3],instant);snow=get(V[4],times);wx=get(V[5],instant)
-  row=[round(min(t),1) if valid(t) else None,round(max(t),1) if valid(t) else None,round(sum(rain),2) if valid(rain) else None,round(max(wind),1) if valid(wind) else None,round(max(gust),1) if valid(gust) else None,round(sum(snow),2) if valid(snow) else None,int(max(wx)) if valid(wx) else None]
+  row=[round(min(t),1) if valid(t) else None,round(max(t),1) if valid(t) else None,round(sum(rain),2) if valid_nonnegative(rain) else None,round(max(wind),1) if valid_nonnegative(wind) else None,round(max(gust),1) if valid_nonnegative(gust) else None,round(sum(snow),2) if valid_nonnegative(snow) else None,int(max(wx)) if valid(wx) else None]
   if any(x is not None for x in row):rows[start]=row
  return rows
 def validate_hourly(datum):
@@ -54,7 +64,7 @@ def fetch_batch(items):
  for (route,key,p),datum in zip(items,d):
   if datum.get('utc_offset_seconds')!=28800:raise RuntimeError('timezone mismatch')
   validate_hourly(datum)
-  out.append((route,key,{'point':p,'grid':{'lat':datum['latitude'],'lon':datum['longitude'],'elevation':datum.get('elevation')},'retrieved_at':fetched,'models':{m:aggregate(datum['hourly'],m) for m in MODELS}}))
+  out.append((route,key,{'point':p,'grid':{'lat':datum['latitude'],'lon':datum['longitude'],'elevation':datum.get('elevation')},'retrieved_at':fetched,'quality_issues':negative_samples(datum['hourly']),'models':{m:aggregate(datum['hourly'],m) for m in MODELS}}))
  return out
 UTC=dt.timezone.utc
 ROUTES={'g13':22,'g16':94}
@@ -135,6 +145,7 @@ def refresh(index,out):
  for r,entries in result.items():
   errors=[]
   for k,e in entries.items():
+   errors.extend({'id':k,**issue} for issue in e.get('quality_issues',[]))
    for m,rows in e['models'].items():
     if not rows:errors.append({'id':k,'kind':'model_unavailable','model':m})
   doc={'schema':1,'source':'Open-Meteo; CC BY 4.0; model-specific native cadence, interpolated hourly then aggregated to 3h; model initialization not supplied','generated_at':now(),'timezone':'Asia/Taipei','columns':COLS,'models':MODELS,'expected_points':len(pts[r]),'errors':errors,'points':entries}
