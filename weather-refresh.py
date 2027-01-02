@@ -125,6 +125,20 @@ def verify_existing(index,out):
   if age<dt.timedelta(minutes=-1) or age>=dt.timedelta(hours=18):raise ValueError(f'{r} snapshot stale or invalid')
   metrics=validate(doc,points)
   print('verified',r,doc['generated_at'],len(doc['points']),metrics,flush=True)
+def fetch_batch_with_timeout_retry(batch):
+ # Only retry genuine timeouts from the same upstream endpoint. Never retry HTTP
+ # errors, access/rate restrictions, TLS verification errors or invalid data.
+ for attempt in range(3):
+  try:
+   return fetch_batch(batch)
+  except (TimeoutError, urllib.error.URLError) as exc:
+   if isinstance(exc,urllib.error.HTTPError):raise
+   reason=exc.reason if isinstance(exc,urllib.error.URLError) else exc
+   if not isinstance(reason,TimeoutError) or attempt==2:raise
+   delay=(5,15)[attempt]
+   print(f'Upstream timeout; retrying current batch in {delay}s ({attempt+1}/2)',flush=True)
+   time.sleep(delay)
+
 def refresh(index,out):
  pts=points_from_site(index)
  items=[(r,k,p) for r,x in pts.items() for k,p in x.items()]
@@ -133,8 +147,8 @@ def refresh(index,out):
  dem=[x for x in items if x[2].get('forecast_elevation_m',x[2]['elevation']) is None]
  batches=[grp[i:i+8] for grp in (known,dem) for i in range(0,len(grp),8)]
  for i,batch in enumerate(batches):
-  # No retry on access denial/rate limit; do not move to another provider or IP.
-  rows=fetch_batch(batch)
+  # Bounded same-endpoint retry only for network timeouts.
+  rows=fetch_batch_with_timeout_retry(batch)
   if len(rows)!=len(batch):raise ValueError('partial response')
   for r,k,data in rows:
    if k in result[r]:raise ValueError('duplicate node')

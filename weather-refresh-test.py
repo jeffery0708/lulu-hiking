@@ -1,5 +1,6 @@
 from pathlib import Path
-import importlib.util,copy,datetime as dt,gzip,json,unittest
+import importlib.util,copy,datetime as dt,gzip,json,unittest,urllib.error
+from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('wr',Path(__file__).with_name('weather-refresh.py'))
 w=importlib.util.module_from_spec(spec);spec.loader.exec_module(w)
 class WeatherQA(unittest.TestCase):
@@ -44,4 +45,16 @@ class WeatherQA(unittest.TestCase):
   for v in w.V[1:5]:h[v+'_ecmwf_ifs']=[0,0,0,0]
   self.assertEqual(w.aggregate(h,'ecmwf_ifs')['2027-01-12T00:00'][2:6],[0,0,0,0])
   self.assertEqual(w.negative_samples(h),[])
+ def test_transient_timeout_recovers_same_batch(self):
+  with patch.object(w,'fetch_batch',side_effect=[urllib.error.URLError(TimeoutError('handshake')),TimeoutError('read'),['ok']]) as f,patch.object(w.time,'sleep') as sleep:
+   self.assertEqual(w.fetch_batch_with_timeout_retry(['a']),['ok']);self.assertEqual(f.call_count,3);self.assertEqual([x.args for x in sleep.call_args_list],[(5,),(15,)]);self.assertTrue(all(x.args==(['a'],) for x in f.call_args_list))
+ def test_timeout_stops_after_three_attempts(self):
+  with patch.object(w,'fetch_batch',side_effect=TimeoutError('network')) as f,patch.object(w.time,'sleep'):
+   with self.assertRaises(TimeoutError):w.fetch_batch_with_timeout_retry([])
+   self.assertEqual(f.call_count,3)
+ def test_http_errors_and_invalid_data_never_retried(self):
+  for e in (urllib.error.HTTPError('https://example.invalid',429,'limit',None,None),urllib.error.HTTPError('https://example.invalid',403,'denied',None,None),urllib.error.URLError('certificate verify failed'),ValueError('invalid payload')):
+   with self.subTest(e=e),patch.object(w,'fetch_batch',side_effect=e) as f,patch.object(w.time,'sleep') as sleep:
+    with self.assertRaises(type(e)):w.fetch_batch_with_timeout_retry([])
+    self.assertEqual(f.call_count,1);sleep.assert_not_called()
 if __name__=='__main__':unittest.main()
